@@ -353,20 +353,54 @@
     log("Saved " + safeTitle + ".epub");
   }
 
+
   // Serialize buildEpubFromHtml into the Bookmarxlet URI
   const bmSource = "(async()=>{" +
+
+    "try{" +
+
     "const cfgEl=document.getElementById('reader-config');" +
     "if(!cfgEl){alert('Open a marxist.com book /read page first.');return;}" +
+
+    // Load JSZip if it isn't already available
     "if(!window.JSZip){" +
-    "await new Promise((res,rej)=>{" +
-    "const s=document.createElement('script');" +
-    "s.src='https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js';" +
-    "s.onload=res;s.onerror=rej;document.head.appendChild(s);" +
-    "});}" +
+      "await new Promise((res,rej)=>{" +
+        "const s=document.createElement('script');" +
+        "s.src='https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js';" +
+        "s.onload=res;" +
+        "s.onerror=()=>rej(new Error('Could not load JSZip.'));" +
+        "document.head.appendChild(s);" +
+      "});" +
+    "}" +
+
+    // IMPORTANT: Include helper functions in bookmarklet scope
+    "const relToRoot=function(localPath){" +
+      "const depth=(localPath.match(/\\//g)||[]).length;" +
+      "if(depth===0)return './';" +
+      "return '../'.repeat(depth);" +
+    "};" +
+
+    // Include the EPUB builder
     "const build=" + buildEpubFromHtml.toString() + ";" +
-    "await build(document.documentElement.outerHTML,location.href,u=>fetch(u),()=>{});" +
-    "})();";
-  document.getElementById("bm-link").href = "javascript:" + encodeURIComponent(bmSource);
+
+    // Generate the EPUB directly from the open page
+    "await build(" +
+      "document.documentElement.outerHTML," +
+      "location.href," +
+      "u=>fetch(u)," +
+      "msg=>console.log('[Bookmarxlet] '+msg)" +
+    ");" +
+
+    "}catch(err){" +
+      "console.error('[Bookmarxlet]',err);" +
+      "alert('Bookmarxlet error: '+err.message);" +
+    "}" +
+
+  "})();";
+
+  document.getElementById("bm-link").href =
+    "javascript:" + encodeURIComponent(bmSource);
+
 
   // Direct URL form
   const form = document.getElementById("convert-form");
