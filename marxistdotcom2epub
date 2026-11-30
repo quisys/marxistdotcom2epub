@@ -330,7 +330,7 @@ if [ "$ncount" -gt 0 ]; then
 
 	awk -v nh="$notes_href" '
 		/<\/manifest>/ {
-			print "  <item id=\"notes\" href=\"" nh "\" media-type=\"application/xhtml+xml\"/>"
+			print "  <item id=\"notes\" href=\"" nh "\" media-type=\"application/xhtml+xml\" properties=\"footnotes\"/>"
 		}
 		/<\/spine>/ {
 			print "  <itemref idref=\"notes\" linear=\"no\"/>"
