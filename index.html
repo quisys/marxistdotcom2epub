@@ -176,6 +176,18 @@
   // Replace this with your deployed Cloudflare Worker URL
   const PROXY_URL = "https://marxistdotcom2epub.quisys.workers.dev";
 
+  // Helper: compute relative path from chapter to OEBPS root (notes.xhtml)
+  function relToRoot(localPath) {
+    const depth = (localPath.match(/\//g) || []).length;
+    if (depth === 0) return "./";
+    return "../".repeat(depth);
+  }
+
+  // Helper: compute relative path from notes.xhtml to chapter
+  function relFromRoot(localPath) {
+    return localPath;
+  }
+
   async function buildEpubFromHtml(pageHtml, pageUrl, fetchAsset, log) {
     const doc = new DOMParser().parseFromString(pageHtml, "text/html");
     const cfgEl = doc.getElementById("reader-config");
@@ -217,10 +229,12 @@
     const xhtmls = hrefs.filter(function (h) {
       return /\.(xhtml|html)$/i.test(decodeURIComponent(h));
     });
-    const firstDir = xhtmls[0] && xhtmls[0].indexOf("/") !== -1
-      ? xhtmls[0].slice(0, xhtmls[0].lastIndexOf("/") + 1)
-      : "";
-    const notesHref = firstDir + "notes.xhtml";
+
+    // Always place notes.xhtml at OEBPS root
+    const notesHref = "notes.xhtml";
+
+    // Build backlink map: note_id -> { refId, chapterHref }
+    const backlinkMap = {};
 
     let done = 0;
     await Promise.all(
@@ -233,14 +247,36 @@
         if (!resp.ok) {
           return;
         }
+
+        const relToNotes = relToRoot(localPath);
+        const chapterHref = localPath;
+
         if (/\.(xhtml|html)$/i.test(localPath) && noteKeys.size > 0) {
           let txt = await resp.text();
+          
+          // Ensure epub namespace
           if (!/xmlns:epub=/i.test(txt)) {
             txt = txt.replace(/<html\b/i, '<html xmlns:epub="http://www.idpf.org/2007/ops"');
           }
-          txt = txt.replace(/href="#([^"]+)"/gi, function (m, id) {
-            return noteKeys.has(id) ? 'href="notes.xhtml#' + id + '"' : m;
+
+          // Replace footnote references with noteref links and track first ref per note per chapter
+          const refCount = {};
+          let globalRefNum = 0;
+          txt = txt.replace(/<a[^>]*href="#([^"]+)"[^>]*>[^<]*<\/a>/gi, function (m, id) {
+            if (!noteKeys.has(id)) return m;
+            
+            refCount[id] = (refCount[id] || 0) + 1;
+            const refId = id + "ref" + refCount[id];
+            globalRefNum++;
+            
+            // Record first reference for backlink
+            if (refCount[id] === 1 && !backlinkMap[id]) {
+              backlinkMap[id] = { refId: refId, chapterHref: chapterHref };
+            }
+            
+            return '<a epub:type="noteref" id="' + refId + '" href="' + relToNotes + 'notes.xhtml#' + id + '">[' + globalRefNum + ']</a>';
           });
+          
           zip.file("OEBPS/" + localPath, txt);
         } else {
           zip.file("OEBPS/" + localPath, await resp.arrayBuffer());
@@ -257,16 +293,24 @@
           .replace(/</g, "&lt;")
           .replace(/>/g, "&gt;");
       };
+      
       const asides = Object.entries(notes)
         .map(function (entry) {
           const k = entry[0];
           const v = entry[1];
           let body = typeof v === "object" ? (v.html || v.text || JSON.stringify(v)) : String(v);
           body = body
-            .replace(/&(?!(amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)/g, "&amp;")
+            .replace(/&(?!(amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)/g, "&")
             .replace(/<(br|hr|img)(\b[^>]*)>/gi, "<$1$2 />")
             .replace(/\/\s*\/>/g, "/>");
-          return '<aside id="' + esc(k) + '" epub:type="footnote">' + body + "</aside>";
+          
+          // Add backlink if this note was referenced
+          const backlink = backlinkMap[k];
+          if (backlink) {
+            body += '<a epub:type="backlink" href="' + esc(backlink.chapterHref) + '#' + esc(backlink.refId) + '">↩</a>';
+          }
+          
+          return '<aside id="' + esc(k) + '" epub:type="footnote">' + body + '</aside>';
         })
         .join("\n");
 
@@ -310,19 +354,18 @@
   }
 
   // Serialize buildEpubFromHtml into the Bookmarxlet URI
-  const bmSource = `(async()=>{
-    const cfgEl=document.getElementById("reader-config");
-    if(!cfgEl){alert("Open a marxist.com book /read page first.");return;}
-    if(!window.JSZip){
-      await new Promise((res,rej)=>{
-        const s=document.createElement("script");
-        s.src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js";
-        s.onload=res;s.onerror=rej;document.head.appendChild(s);
-      });
-    }
-    const build=${buildEpubFromHtml.toString()};
-    await build(document.documentElement.outerHTML,location.href,u=>fetch(u),()=>{});
-  })();`;
+  const bmSource = "(async()=>{" +
+    "const cfgEl=document.getElementById('reader-config');" +
+    "if(!cfgEl){alert('Open a marxist.com book /read page first.');return;}" +
+    "if(!window.JSZip){" +
+    "await new Promise((res,rej)=>{" +
+    "const s=document.createElement('script');" +
+    "s.src='https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js';" +
+    "s.onload=res;s.onerror=rej;document.head.appendChild(s);" +
+    "});}" +
+    "const build=" + buildEpubFromHtml.toString() + ";" +
+    "await build(document.documentElement.outerHTML,location.href,u=>fetch(u),()=>{});" +
+    "})();";
   document.getElementById("bm-link").href = "javascript:" + encodeURIComponent(bmSource);
 
   // Direct URL form
