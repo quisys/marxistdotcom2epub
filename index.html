@@ -5,7 +5,6 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>marxistdotcom2epub</title>
 <style>
-  body {
     max-width: 42em;
     margin: 2.5em auto;
     padding: 0 1.2em;
@@ -326,7 +325,7 @@
       opfText = opfText
         .replace(
           "</manifest>",
-          '  <item id="notes" href="' + notesHref + '" media-type="application/xhtml+xml"/>\n</manifest>'
+          '  <item id="notes" href="' + notesHref + '" media-type="application/xhtml+xml" properties="footnotes"/>\n</manifest>'
         )
         .replace(
           "</spine>",
@@ -443,3 +442,4 @@
 
 </body>
 </html>
+  body {
