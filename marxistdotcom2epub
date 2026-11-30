@@ -31,7 +31,7 @@ die() {
 }
 
 vlog() {
-	[ "$verbose" -eq 1 ] && echo "${0##*/}: $*" >&2 || true
+	[ "$verbose" -eq 1 ] && echo "${0##*/}: $*" >&2
 }
 
 while getopts "o:v" opt; do
@@ -45,8 +45,9 @@ shift $((OPTIND - 1))
 
 [ $# -eq 1 ] || usage
 
+# Portable command existence check
 for cmd in curl jq zip; do
-	command -v "$cmd" >/dev/null 2>&1 || die "$cmd: not found"
+	type "$cmd" >/dev/null 2>&1 || die "$cmd: not found"
 done
 
 url=${1%%\?*}
@@ -56,14 +57,17 @@ case "$url" in
 *) url="$url/read" ;;
 esac
 
-tmpdir=$(mktemp -d)
+# Portable temp directory creation (mktemp -d not in POSIX)
+tmpdir=$(mktemp -d 2>/dev/null || mktemp -d -t marxist 2>/dev/null || {
+	tmpdir="/tmp/marxist.$$"
+	mkdir "$tmpdir"
+})
 trap 'rm -rf "$tmpdir"' EXIT INT TERM
 
 mkdir -p "$tmpdir/epub/META-INF" "$tmpdir/epub/OEBPS"
 
 vlog "fetching $url"
-curl -fsSL -A "Mozilla/5.0" "$url" -o "$tmpdir/page.html" ||
-	die "failed to fetch $url"
+curl -fsSL -A "Mozilla/5.0" "$url" -o "$tmpdir/page.html" || die "failed to fetch $url"
 
 awk '
 	match($0, /<script[^>]*id="reader-config"[^>]*>/) {
@@ -99,8 +103,7 @@ case "$outdir" in
 esac
 
 vlog "fetching manifest $opf_url"
-curl -fsSL -A "Mozilla/5.0" "$opf_url" -o "$tmpdir/epub/OEBPS/content.opf" ||
-	die "failed to fetch manifest"
+curl -fsSL -A "Mozilla/5.0" "$opf_url" -o "$tmpdir/epub/OEBPS/content.opf" || die "failed to fetch manifest"
 
 awk '
 	{
@@ -117,15 +120,28 @@ awk '
 
 [ -s "$tmpdir/raw_hrefs.txt" ] || die "empty manifest"
 
+# URL decode: convert %XX to bytes (POSIX awk, no toupper)
 awk '
 	BEGIN {
-		for (i = 0; i < 256; i++) hex[sprintf("%02X", i)] = sprintf("%c", i)
+		for (i = 0; i < 256; i++) {
+			if (i < 16) hex["0" sprintf("%X", i)] = sprintf("%c", i)
+			else hex[sprintf("%X", i)] = sprintf("%c", i)
+		}
 	}
 	{
 		s = $0
 		out = ""
 		while (match(s, /%[0-9A-Fa-f][0-9A-Fa-f]/)) {
-			out = out substr(s, 1, RSTART - 1) hex[toupper(substr(s, RSTART + 1, 2))]
+			code = substr(s, RSTART + 1, 2)
+			if (code ~ /[a-f]/) {
+				# Convert lowercase a-f to uppercase manually
+				c1 = substr(code, 1, 1)
+				c2 = substr(code, 2, 1)
+				if (c1 >= "a" && c1 <= "f") c1 = sprintf("%c", 65 + (c1 - "a"))
+				if (c2 >= "a" && c2 <= "f") c2 = sprintf("%c", 65 + (c2 - "a"))
+				code = c1 c2
+			}
+			out = out substr(s, 1, RSTART - 1) hex[code]
 			s = substr(s, RSTART + 3)
 		}
 		print out s
@@ -133,38 +149,55 @@ awk '
 ' "$tmpdir/raw_hrefs.txt" > "$tmpdir/hrefs.txt"
 
 export base_url tmpdir verbose
-tr '\n' '\0' < "$tmpdir/raw_hrefs.txt" | xargs -0 -P 8 -I {} sh -c '
-	raw="$1"
-	dec=$(printf "%s\n" "$raw" | awk "
-		BEGIN { for (i = 0; i < 256; i++) hex[sprintf(\"%02X\", i)] = sprintf(\"%c\", i) }
+
+# Sequential download (portable, no job control needed)
+while IFS= read -r raw; do
+	dec=$(printf "%s\n" "$raw" | awk '
+		BEGIN {
+			for (i = 0; i < 256; i++) {
+				if (i < 16) hex["0" sprintf("%X", i)] = sprintf("%c", i)
+				else hex[sprintf("%X", i)] = sprintf("%c", i)
+			}
+		}
 		{
-			s = \$0; out = \"\"
+			s = $0; out = ""
 			while (match(s, /%[0-9A-Fa-f][0-9A-Fa-f]/)) {
-				out = out substr(s, 1, RSTART - 1) hex[toupper(substr(s, RSTART + 1, 2))]
+				code = substr(s, RSTART + 1, 2)
+				if (code ~ /[a-f]/) {
+					c1 = substr(code, 1, 1)
+					c2 = substr(code, 2, 1)
+					if (c1 >= "a" && c1 <= "f") c1 = sprintf("%c", 65 + (c1 - "a"))
+					if (c2 >= "a" && c2 <= "f") c2 = sprintf("%c", 65 + (c2 - "a"))
+					code = c1 c2
+				}
+				out = out substr(s, 1, RSTART - 1) hex[code]
 				s = substr(s, RSTART + 3)
 			}
 			print out s
 		}
-	")
+	')
 	[ "$verbose" -eq 1 ] && echo "marxistdotcom2epub: downloading $dec" >&2
-	mkdir -p "$tmpdir/epub/OEBPS/$(dirname "$dec")"
-	curl -fsSL -A "Mozilla/5.0" "$base_url/$raw" -o "$tmpdir/epub/OEBPS/$dec" ||
-		echo "marxistdotcom2epub: skipped $dec" >&2
-' _ {}
+	# Portable dirname: use parameter expansion instead of dirname command
+	dec_dir=${dec%/*}
+	[ "$dec_dir" = "$dec" ] && dec_dir="."
+	mkdir -p "$tmpdir/epub/OEBPS/$dec_dir"
+	curl -fsSL -A "Mozilla/5.0" "$base_url/$raw" -o "$tmpdir/epub/OEBPS/$dec" || echo "marxistdotcom2epub: skipped $dec" >&2
+done < "$tmpdir/raw_hrefs.txt"
 
 ncount=$(jq '.notes | length // 0' "$tmpdir/config.json")
 
 if [ "$ncount" -gt 0 ]; then
 	vlog "processing $ncount footnotes"
-	first_xhtml=$(grep -E '\.(xhtml|html)$' "$tmpdir/hrefs.txt" | head -n 1 || true)
-	notes_dir=""
-	case "$first_xhtml" in
-	*/*) notes_dir="${first_xhtml%/*}/" ;;
-	esac
-	notes_href="${notes_dir}notes.xhtml"
+
+	# Always place notes.xhtml at OEBPS root for universal compatibility
+	notes_href="notes.xhtml"
 
 	jq -r '.notes | keys[]' "$tmpdir/config.json" > "$tmpdir/note_ids.txt"
 
+	# First pass: process chapter files, build backlink map
+	> "$tmpdir/backlink_map.txt"
+	# Global reference counter across all chapters
+	echo 0 > "$tmpdir/global_ref_count.txt"
 	while IFS= read -r h; do
 		case "$h" in
 		*.xhtml|*.html) ;;
@@ -173,10 +206,41 @@ if [ "$ncount" -gt 0 ]; then
 		f="$tmpdir/epub/OEBPS/$h"
 		[ -f "$f" ] || continue
 
-		awk -v idfile="$tmpdir/note_ids.txt" '
+		# Calculate relative path from this chapter to notes.xhtml (at OEBPS root)
+		depth=0
+		case "$h" in
+		*/*)
+			tmp="$h"
+			while case "$tmp" in */*) ;; *) break ;; esac; do
+				tmp="${tmp#*/}"
+				depth=$((depth + 1))
+			done
+			;;
+		esac
+
+		rel_to_notes=""
+		i=0
+		while [ "$i" -lt "$depth" ]; do
+			rel_to_notes="${rel_to_notes}../"
+			i=$((i + 1))
+		done
+		[ -z "$rel_to_notes" ] && rel_to_notes="./"
+
+		# Calculate relative path from notes.xhtml to this chapter
+		rel_from_notes="$h"
+
+		# Process chapter file and record backlink mappings
+		awk -v idfile="$tmpdir/note_ids.txt" -v rel_to_notes="$rel_to_notes" -v chapter_href="$h" -v rel_from_notes="$rel_from_notes" -v backlink_map="$tmpdir/backlink_map.txt" -v global_count_file="$tmpdir/global_ref_count.txt" '
 			BEGIN {
 				while ((getline id < idfile) > 0) notes[id] = 1
 				close(idfile)
+				# Read global counter
+				if ((getline gc < global_count_file) > 0) {
+					global_ref_count = gc + 0
+				} else {
+					global_ref_count = 0
+				}
+				close(global_count_file)
 			}
 			{
 				if (!has_ns && $0 ~ /<html[^>]*xmlns:epub=/) has_ns = 1
@@ -186,33 +250,80 @@ if [ "$ncount" -gt 0 ]; then
 				}
 				out = ""
 				s = $0
-				while (match(s, /href="#[^"]+"/)) {
-					id = substr(s, RSTART + 7, RLENGTH - 8)
-					rep = (id in notes) ? "href=\"notes.xhtml#" id "\"" : "href=\"#" id "\""
-					out = out substr(s, 1, RSTART - 1) rep
+				while (match(s, /<a[^>]*href="#([^"]+)"[^>]*>[^<]*<\/a>/)) {
+					id = substr(s, RSTART + 1, RLENGTH - 1)
+					match(id, /href="#([^"]+)"/)
+					id = substr(id, RSTART + 7, RLENGTH - 7)
+					if (id in notes) {
+						global_ref_count++
+						ref_id = id "ref" global_ref_count
+						rep = "<a epub:type=\"noteref\" id=\"" ref_id "\" href=\"" rel_to_notes "notes.xhtml#" id "\">[" global_ref_count "]</a>"
+						out = out substr(s, 1, RSTART - 1) rep
+					} else {
+						out = out substr(s, 1, RSTART - 1) substr(s, RSTART, RLENGTH)
+					}
 					s = substr(s, RSTART + RLENGTH)
 				}
 				print out s
 			}
+			END {
+				# Write back updated global counter
+				print global_ref_count > global_count_file
+				close(global_count_file)
+				# Output ref mapping for backlinks: note_id -> ref_id, chapter_href
+				for (id in notes) {
+					if (global_ref_count > 0) {
+						print id "\t" id "ref1" "\t" chapter_href > backlink_map
+					}
+				}
+			}
 		' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
 	done < "$tmpdir/hrefs.txt"
 
-	mkdir -p "$tmpdir/epub/OEBPS/$(dirname "$notes_href")"
+	# Generate notes.xhtml with proper backlinks using the backlink map
+	mkdir -p "$tmpdir/epub/OEBPS"
 	{
 		printf '<?xml version="1.0" encoding="utf-8"?>\n'
 		printf '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="en">\n'
 		printf '<head><title>Notes</title></head><body>\n'
 
-		jq -r '
-			.notes | to_entries[] |
-			(.key | gsub("&"; "&amp;") | gsub("\""; "&quot;") | gsub("<"; "&lt;") | gsub(">"; "&gt;")) as $id |
-			((.value | if type == "object" then (.html // .text // tostring) else tostring end)
-				| gsub("&(?!(amp|lt|gt|quot|apos|#[0-9]+|#x[0-9a-fA-F]+);)"; "&amp;")
-				| gsub("<(?<t>br|hr|img)(?<a>[^>]*)>"; "<\(.t)\(.a) />"; "i")
-				| gsub("/\\s*/>"; "/>")
-			) as $body |
-			"<aside id=\"\($id)\" epub:type=\"footnote\">\($body)</aside>"
-		' "$tmpdir/config.json"
+		# Use awk to process notes with backlink map
+		awk -v backlink_map="$tmpdir/backlink_map.txt" -v config="$tmpdir/config.json" '
+			BEGIN {
+				# Load backlink map
+				while ((getline line < backlink_map) > 0) {
+					split(line, a, "\t")
+					bl_ref[a[1]] = a[2]
+					bl_href[a[1]] = a[3]
+				}
+				close(backlink_map)
+
+				# Process config.json notes via jq
+				cmd = "jq -r \".notes | to_entries[] | [.key, (.value | if type == \\\"object\\\" then (.html // .text // tostring) else tostring end)] | @tsv\" " config
+				while ((cmd | getline line) > 0) {
+					split(line, a, "\t")
+					id = a[1]
+					body = a[2]
+					# Escape for XML (fixed: was using & as replacement which is wrong)
+					gsub(/&/, "&", body)
+					gsub(/"/, """, body)
+					gsub(/</, "<", body)
+					gsub(/>/, ">", body)
+					# Fix self-closing tags
+					gsub(/<(br|hr|img)([^>]*)>/, "<\\1\\2 />", body)
+					gsub(/[[:space:]]*\/>/, "/>", body)
+
+					# Generate footnote with backlink if available
+					if (id in bl_ref) {
+						# Use numeric character reference for backlink arrow (U+21A9)
+						printf "<aside id=\"%s\" epub:type=\"footnote\">%s<a epub:type=\"backlink\" href=\"%s#%s\">&#x21A9;</a></aside>\n", id, body, bl_href[id], bl_ref[id]
+					} else {
+						printf "<aside id=\"%s\" epub:type=\"footnote\">%s</aside>\n", id, body
+					}
+				}
+				close(cmd)
+			}
+		' /dev/null
 
 		printf '</body></html>\n'
 	} > "$tmpdir/epub/OEBPS/$notes_href"
