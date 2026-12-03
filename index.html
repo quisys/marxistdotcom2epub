@@ -175,16 +175,24 @@
   // Replace this with your deployed Cloudflare Worker URL
   const PROXY_URL = "https://marxistdotcom2epub.quisys.workers.dev";
 
-  // Helper: compute relative path from chapter to OEBPS root (notes.xhtml)
-  function relToRoot(localPath) {
-    const depth = (localPath.match(/\//g) || []).length;
-    if (depth === 0) return "./";
-    return "../".repeat(depth);
-  }
+  // XML escape helper
+  const esc = function (s) {
+    return s
+      .replace(/&/g, "&amp;")
+      .replace(/"/g, "&quot;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+  };
 
-  // Helper: compute relative path from notes.xhtml to chapter
-  function relFromRoot(localPath) {
-    return localPath;
+  // Get note body from note object
+  function getNoteBody(v) {
+    let body = typeof v === "object" ? (v.html || v.text || JSON.stringify(v)) : String(v);
+    // Fix self-closing tags
+    body = body
+      .replace(/&(?!(amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)/g, "&amp;")
+      .replace(/<(br|hr|img)(\b[^>]*)>/gi, "<$1$2 />")
+      .replace(/\/\s*\/>/g, "/>");
+    return body;
   }
 
   async function buildEpubFromHtml(pageHtml, pageUrl, fetchAsset, log) {
@@ -225,16 +233,6 @@
       '</container>\n'
     );
 
-    const xhtmls = hrefs.filter(function (h) {
-      return /\.(xhtml|html)$/i.test(decodeURIComponent(h));
-    });
-
-    // Always place notes.xhtml at OEBPS root
-    const notesHref = "notes.xhtml";
-
-    // Build backlink map: note_id -> { refId, chapterHref }
-    const backlinkMap = {};
-
     let done = 0;
     await Promise.all(
       hrefs.map(async function (raw) {
@@ -247,35 +245,49 @@
           return;
         }
 
-        const relToNotes = relToRoot(localPath);
-        const chapterHref = localPath;
-
         if (/\.(xhtml|html)$/i.test(localPath) && noteKeys.size > 0) {
           let txt = await resp.text();
-          
+
           // Ensure epub namespace
           if (!/xmlns:epub=/i.test(txt)) {
             txt = txt.replace(/<html\b/i, '<html xmlns:epub="http://www.idpf.org/2007/ops"');
           }
 
-          // Replace footnote references with noteref links and track first ref per note per chapter
-          const refCount = {};
-          let globalRefNum = 0;
+          // Replace footnote references with endnote links and append endnotes at chapter end
+          // Matches working kepub: bidirectional same-file anchors with koboSpan
+          let chapterRefCount = 0;
+          const endnotes = []; // Array of {num, id, content}
+
           txt = txt.replace(/<a[^>]*href="#([^"]+)"[^>]*>[^<]*<\/a>/gi, function (m, id) {
             if (!noteKeys.has(id)) return m;
-            
-            refCount[id] = (refCount[id] || 0) + 1;
-            const refId = id + "ref" + refCount[id];
-            globalRefNum++;
-            
-            // Record first reference for backlink
-            if (refCount[id] === 1 && !backlinkMap[id]) {
-              backlinkMap[id] = { refId: refId, chapterHref: chapterHref };
-            }
-            
-            return '<a epub:type="noteref" id="' + refId + '" href="' + relToNotes + 'notes.xhtml#' + id + '">[' + globalRefNum + ']</a>';
+
+            chapterRefCount++;
+            const num = chapterRefCount;
+            const noteObj = notes[id];
+            let body = getNoteBody(noteObj);
+
+            // Store for endnotes section at end of chapter
+            endnotes.push({num: num, id: id, content: body});
+
+            // Endnote reference link: bidirectional anchor with koboSpan
+            // Matches working kepub: <sup class="footnote-ref"><a href="#nN" name="fN" id="fN"><span class="koboSpan">[N]</span></a></sup>
+            return '<sup class="footnote-ref"><a href="#n' + num + '" name="f' + num + '" id="f' + num + '"><span class="koboSpan">[' + num + ']</span></a></sup>';
           });
-          
+
+          // Append endnotes at end of body if any footnotes found
+          if (endnotes.length > 0) {
+            let endnotesHtml = '<hr class="footnotes-hr"/>\n' +
+              '<div class="footnotes">\n' +
+              '<h3 class="footnotes-title"><span class="koboSpan">Notes</span></h3>\n';
+            endnotes.forEach(function (en) {
+              endnotesHtml += '<p class="endnote"><a href="#f' + en.num + '" name="n' + en.num + '" id="n' + en.num + '" class="calibre9"><span class="koboSpan">' + en.num + '.</span></a> ' + en.content + '</p>\n';
+            });
+            endnotesHtml += '</div>\n';
+
+            // Insert before </body>
+            txt = txt.replace(/<\/body>/i, endnotesHtml + '</body>');
+          }
+
           zip.file("OEBPS/" + localPath, txt);
         } else {
           zip.file("OEBPS/" + localPath, await resp.arrayBuffer());
@@ -283,57 +295,8 @@
       })
     );
 
-    if (noteKeys.size > 0) {
-      log("Building notes.xhtml (" + noteKeys.size + " notes)...");
-      const esc = function (s) {
-        return s
-          .replace(/&/g, "&amp;")
-          .replace(/"/g, "&quot;")
-          .replace(/</g, "&lt;")
-          .replace(/>/g, "&gt;");
-      };
-      
-      const asides = Object.entries(notes)
-        .map(function (entry) {
-          const k = entry[0];
-          const v = entry[1];
-          let body = typeof v === "object" ? (v.html || v.text || JSON.stringify(v)) : String(v);
-          body = body
-            .replace(/&(?!(amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)/g, "&")
-            .replace(/<(br|hr|img)(\b[^>]*)>/gi, "<$1$2 />")
-            .replace(/\/\s*\/>/g, "/>");
-          
-          // Add backlink if this note was referenced
-          const backlink = backlinkMap[k];
-          if (backlink) {
-            body += '<a epub:type="backlink" href="' + esc(backlink.chapterHref) + '#' + esc(backlink.refId) + '">↩</a>';
-          }
-          
-          return '<aside id="' + esc(k) + '" epub:type="footnote">' + body + '</aside>';
-        })
-        .join("\n");
-
-      zip.file(
-        "OEBPS/" + notesHref,
-        '<?xml version="1.0" encoding="utf-8"?>\n' +
-        '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="en">\n' +
-        "<head><title>Notes</title></head><body>\n" +
-        asides +
-        "\n</body></html>\n"
-      );
-
-      opfText = opfText
-        .replace(
-          "</manifest>",
-          '  <item id="notes" href="' + notesHref + '" media-type="application/xhtml+xml" properties="footnotes"/>\n</manifest>'
-        )
-        .replace(
-          "</spine>",
-          '  <itemref idref="notes" linear="no"/>\n</spine>'
-        );
-    }
-
-    zip.file("OEBPS/content.opf", opfText);
+    // No separate notes.xhtml needed - endnotes are at end of each chapter
+    // No OPF changes needed for notes
     log("Packing archive...");
 
     const blob = await zip.generateAsync({
@@ -372,12 +335,9 @@
       "});" +
     "}" +
 
-    // IMPORTANT: Include helper functions in bookmarklet scope
-    "const relToRoot=function(localPath){" +
-      "const depth=(localPath.match(/\\//g)||[]).length;" +
-      "if(depth===0)return './';" +
-      "return '../'.repeat(depth);" +
-    "};" +
+    // XML escape helper (needed by build function)
+    "const esc=function(s){return s.replace(/&/g,'&amp;').replace(/\"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;');};" +
+    "const getNoteBody=function(v){let b=typeof v==='object'?(v.html||v.text||JSON.stringify(v)):String(v);return b.replace(/&(?!(amp|lt|gt|quot|apos|#\\d+|#x[0-9a-fA-F]+);)/g,'&amp;').replace(/<(br|hr|img)(\\b[^>]*)>/gi,'<$1$2 />').replace(/\\/\\s*\\/>/g,'/>');};" +
 
     // Include the EPUB builder
     "const build=" + buildEpubFromHtml.toString() + ";" +
@@ -442,4 +402,3 @@
 
 </body>
 </html>
-  body {
