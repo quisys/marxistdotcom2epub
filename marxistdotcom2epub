@@ -189,15 +189,11 @@ ncount=$(jq '.notes | length // 0' "$tmpdir/config.json")
 if [ "$ncount" -gt 0 ]; then
 	vlog "processing $ncount footnotes"
 
-	# Always place notes.xhtml at OEBPS root for universal compatibility
-	notes_href="notes.xhtml"
+	# Export notes as JSON for easy access in awk
+	jq -c '.notes' "$tmpdir/config.json" > "$tmpdir/notes.json"
 
-	jq -r '.notes | keys[]' "$tmpdir/config.json" > "$tmpdir/note_ids.txt"
-
-	# First pass: process chapter files, build backlink map
-	> "$tmpdir/backlink_map.txt"
-	# Global reference counter across all chapters
-	echo 0 > "$tmpdir/global_ref_count.txt"
+	# Process each chapter: replace footnote refs with endnote links,
+	# and append endnotes at end of chapter body
 	while IFS= read -r h; do
 		case "$h" in
 		*.xhtml|*.html) ;;
@@ -206,138 +202,81 @@ if [ "$ncount" -gt 0 ]; then
 		f="$tmpdir/epub/OEBPS/$h"
 		[ -f "$f" ] || continue
 
-		# Calculate relative path from this chapter to notes.xhtml (at OEBPS root)
-		depth=0
-		case "$h" in
-		*/*)
-			tmp="$h"
-			while case "$tmp" in */*) ;; *) break ;; esac; do
-				tmp="${tmp#*/}"
-				depth=$((depth + 1))
-			done
-			;;
-		esac
-
-		rel_to_notes=""
-		i=0
-		while [ "$i" -lt "$depth" ]; do
-			rel_to_notes="${rel_to_notes}../"
-			i=$((i + 1))
-		done
-		[ -z "$rel_to_notes" ] && rel_to_notes="./"
-
-		# Calculate relative path from notes.xhtml to this chapter
-		rel_from_notes="$h"
-
-		# Process chapter file and record backlink mappings
-		awk -v idfile="$tmpdir/note_ids.txt" -v rel_to_notes="$rel_to_notes" -v chapter_href="$h" -v rel_from_notes="$rel_from_notes" -v backlink_map="$tmpdir/backlink_map.txt" -v global_count_file="$tmpdir/global_ref_count.txt" '
+		# Process chapter file: replace refs and append endnotes before </body>
+		awk -v notes_file="$tmpdir/notes.json" '
 			BEGIN {
-				while ((getline id < idfile) > 0) notes[id] = 1
-				close(idfile)
-				# Read global counter
-				if ((getline gc < global_count_file) > 0) {
-					global_ref_count = gc + 0
-				} else {
-					global_ref_count = 0
+				# Load note IDs and content
+				cmd = "jq -r \"to_entries[] | [.key, (.value | if type == \\\"object\\\" then (.html // .text // tostring) else tostring end)] | @tsv\" " notes_file
+				while ((cmd | getline line) > 0) {
+					split(line, a, "\t")
+					note_id[a[1]] = a[2]
 				}
-				close(global_count_file)
+				close(cmd)
+
+				chapter_ref_count = 0
+				has_ns = 0
+				output = ""
 			}
 			{
-				if (!has_ns && $0 ~ /<html[^>]*xmlns:epub=/) has_ns = 1
+				# Ensure epub namespace
 				if (!has_ns && $0 ~ /<html([ >]|$)/) {
 					sub(/<html/, "<html xmlns:epub=\"http://www.idpf.org/2007/ops\"")
 					has_ns = 1
 				}
-				out = ""
+
+				# Process footnote references: <a href="#note-id">text</a>
 				s = $0
+				out = ""
 				while (match(s, /<a[^>]*href="#([^"]+)"[^>]*>[^<]*<\/a>/)) {
-					id = substr(s, RSTART + 1, RLENGTH - 1)
-					match(id, /href="#([^"]+)"/)
-					id = substr(id, RSTART + 7, RLENGTH - 7)
-					if (id in notes) {
-						global_ref_count++
-						ref_id = id "ref" global_ref_count
-						rep = "<a epub:type=\"noteref\" id=\"" ref_id "\" href=\"" rel_to_notes "notes.xhtml#" id "\">[" global_ref_count "]</a>"
-						out = out substr(s, 1, RSTART - 1) rep
+					m_start = RSTART
+					m_len = RLENGTH
+					full_match = substr(s, m_start, m_len)
+					match(full_match, /href="#([^"]+)"/)
+					id = substr(full_match, RSTART + 7, RLENGTH - 8)
+
+					if (id in note_id) {
+						chapter_ref_count++
+						# Endnote reference link: bidirectional anchor with koboSpan
+						# Matches working kepub: <sup class="footnote-ref"><a href="#nN" name="fN" id="fN"><span class="koboSpan">[N]</span></a></sup>
+						rep = "<sup class=\"footnote-ref\"><a href=\"#n" chapter_ref_count "\" name=\"f" chapter_ref_count "\" id=\"f" chapter_ref_count "\"><span class=\"koboSpan\">[" chapter_ref_count "]</span></a></sup>"
+						out = out substr(s, 1, m_start - 1) rep
+						# Store note content for endnotes section
+						endnote_id[chapter_ref_count] = id
+						endnote_content[chapter_ref_count] = note_id[id]
 					} else {
-						out = out substr(s, 1, RSTART - 1) substr(s, RSTART, RLENGTH)
+						out = out substr(s, 1, m_start - 1) full_match
 					}
-					s = substr(s, RSTART + RLENGTH)
+					s = substr(s, m_start + m_len)
 				}
-				print out s
+				output = output out s "\n"
 			}
 			END {
-				# Write back updated global counter
-				print global_ref_count > global_count_file
-				close(global_count_file)
-				# Output ref mapping for backlinks: note_id -> ref_id, chapter_href
-				for (id in notes) {
-					if (global_ref_count > 0) {
-						print id "\t" id "ref1" "\t" chapter_href > backlink_map
+				# Insert endnotes before </body> if any footnotes found
+				if (chapter_ref_count > 0) {
+					endnotes_html = "<hr class=\"footnotes-hr\"/>\n"
+					endnotes_html = endnotes_html "<div class=\"footnotes\">\n"
+					endnotes_html = endnotes_html "<h3 class=\"footnotes-title\"><span class=\"koboSpan\">Notes</span></h3>\n"
+					for (i = 1; i <= chapter_ref_count; i++) {
+						id = endnote_id[i]
+						body = endnote_content[i]
+						# Fix self-closing tags for XHTML compliance
+						gsub(/<(br|hr|img)([^>]*)>/, "<\\1\\2 />", body)
+						gsub(/[[:space:]]*\/>/, "/>", body)
+						# Strip outer <p> tags from note content to avoid nested paragraphs
+						sub(/^<p>/, "", body)
+						sub(/<\/p>$/, "", body)
+						# Endnote target: bidirectional anchor with koboSpan
+						# Matches working kepub: <p class="endnote"><a href="#fN" name="nN" id="nN" class="calibre9"><span class="koboSpan">N.</span></a> content</p>
+						endnotes_html = endnotes_html "<p class=\"endnote\"><a href=\"#f" i "\" name=\"n" i "\" id=\"n" i "\" class=\"calibre9\"><span class=\"koboSpan\">" i ".</span></a> " body "</p>\n"
 					}
+					endnotes_html = endnotes_html "</div>\n"
+					# Insert before </body>
+					sub(/<\/body>/, endnotes_html "</body>", output)
 				}
+				print output
 			}
 		' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
 	done < "$tmpdir/hrefs.txt"
-
-	# Generate notes.xhtml with proper backlinks using the backlink map
-	mkdir -p "$tmpdir/epub/OEBPS"
-	{
-		printf '<?xml version="1.0" encoding="utf-8"?>\n'
-		printf '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="en">\n'
-		printf '<head><title>Notes</title></head><body>\n'
-
-		# Use awk to process notes with backlink map
-		awk -v backlink_map="$tmpdir/backlink_map.txt" -v config="$tmpdir/config.json" '
-			BEGIN {
-				# Load backlink map
-				while ((getline line < backlink_map) > 0) {
-					split(line, a, "\t")
-					bl_ref[a[1]] = a[2]
-					bl_href[a[1]] = a[3]
-				}
-				close(backlink_map)
-
-				# Process config.json notes via jq
-				cmd = "jq -r \".notes | to_entries[] | [.key, (.value | if type == \\\"object\\\" then (.html // .text // tostring) else tostring end)] | @tsv\" " config
-				while ((cmd | getline line) > 0) {
-					split(line, a, "\t")
-					id = a[1]
-					body = a[2]
-					# Escape for XML (fixed: was using & as replacement which is wrong)
-					gsub(/&/, "&", body)
-					gsub(/"/, """, body)
-					gsub(/</, "<", body)
-					gsub(/>/, ">", body)
-					# Fix self-closing tags
-					gsub(/<(br|hr|img)([^>]*)>/, "<\\1\\2 />", body)
-					gsub(/[[:space:]]*\/>/, "/>", body)
-
-					# Generate footnote with backlink if available
-					if (id in bl_ref) {
-						# Use numeric character reference for backlink arrow (U+21A9)
-						printf "<aside id=\"%s\" epub:type=\"footnote\">%s<a epub:type=\"backlink\" href=\"%s#%s\">&#x21A9;</a></aside>\n", id, body, bl_href[id], bl_ref[id]
-					} else {
-						printf "<aside id=\"%s\" epub:type=\"footnote\">%s</aside>\n", id, body
-					}
-				}
-				close(cmd)
-			}
-		' /dev/null
-
-		printf '</body></html>\n'
-	} > "$tmpdir/epub/OEBPS/$notes_href"
-
-	awk -v nh="$notes_href" '
-		/<\/manifest>/ {
-			print "  <item id=\"notes\" href=\"" nh "\" media-type=\"application/xhtml+xml\" properties=\"footnotes\"/>"
-		}
-		/<\/spine>/ {
-			print "  <itemref idref=\"notes\" linear=\"no\"/>"
-		}
-		{ print }
-	' "$tmpdir/epub/OEBPS/content.opf" > "$tmpdir/epub/OEBPS/content.opf.tmp" &&
-		mv "$tmpdir/epub/OEBPS/content.opf.tmp" "$tmpdir/epub/OEBPS/content.opf"
 fi
 
 printf 'application/epub+zip' > "$tmpdir/epub/mimetype"
